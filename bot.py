@@ -103,13 +103,21 @@ def make_embed(
     return embed
 
 
-def simple_embed(title, description, color):
-    """Clean Sapphire-style embed: just a title, text and a colour bar."""
-    return discord.Embed(
-        title=title,
-        description=description,
-        color=color
-    )
+def status_card(title, text, color):
+    """
+    Sapphire-style card: coloured side bar, bold title,
+    divider line, then the text underneath.
+    (Needs discord.py 2.6+)
+    """
+    view = discord.ui.LayoutView()
+
+    container = discord.ui.Container(accent_colour=color)
+    container.add_item(discord.ui.TextDisplay(f"### {title}"))
+    container.add_item(discord.ui.Separator())
+    container.add_item(discord.ui.TextDisplay(text))
+
+    view.add_item(container)
+    return view
 
 
 def is_staff(interaction: discord.Interaction):
@@ -362,15 +370,15 @@ async def solved(interaction: discord.Interaction):
 
     close_at = int(time.time()) + AUTO_CLOSE_SECONDS
 
-    embed = simple_embed(
+    card = status_card(
         "Marked as Solved",
         f"Auto closes <t:{close_at}:R>. "
         f"Use {bot.cmd('unsolve')} to cancel.",
         GREEN
     )
 
-    # Sent as the direct response, so Discord shows "X used /solved" above it
-    await interaction.response.send_message(embed=embed)
+    # Direct response, so Discord shows "X used /solved" above the card
+    await interaction.response.send_message(view=card)
 
     old_task = close_tasks.pop(thread.id, None)
     if old_task:
@@ -419,13 +427,13 @@ async def unsolve(interaction: discord.Interaction):
     if task:
         task.cancel()
 
-    await interaction.response.send_message(
-        embed=simple_embed(
-            "Marked as Unsolved",
-            "Auto close cancelled. This request is open again.",
-            PURPLE
-        )
+    card = status_card(
+        "Marked as Unsolved",
+        "Auto close cancelled. This request is open again.",
+        PURPLE
     )
+
+    await interaction.response.send_message(view=card)
 
     try:
         await thread.edit(archived=False, locked=False)
