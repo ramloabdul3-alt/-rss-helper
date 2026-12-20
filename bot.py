@@ -504,13 +504,18 @@ class SupportModal(discord.ui.Modal):
 
         unsolved_tag = find_tag(forum, UNSOLVED_TAG_NAME)
 
+                unsolved_tag = find_tag(forum, UNSOLVED_TAG_NAME)
+
         if unsolved_tag is None or find_tag(forum, SOLVED_TAG_NAME) is None:
+            seen = ", ".join(f"`{t.name}`" for t in forum.available_tags) or "none"
             await interaction.followup.send(
                 embed=make_embed(
                     "Forum Tags Missing",
                     (
                         f"The support forum needs two tags named "
                         f"**{SOLVED_TAG_NAME}** and **{UNSOLVED_TAG_NAME}**.\n\n"
+                        f"**Forum:** {forum.mention}\n"
+                        f"**Tags I can see:** {seen}\n\n"
                         "Please ask an administrator to add them."
                     ),
                     RED
