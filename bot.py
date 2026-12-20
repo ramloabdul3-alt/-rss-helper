@@ -1,9 +1,11 @@
 
 import os
+import re
 import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+from datetime import datetime, timezone
 
 load_dotenv()
 
@@ -14,6 +16,16 @@ STAFF_ROLE_ID = int(os.getenv("STAFF_ROLE_ID", "0"))
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing.")
+
+# RSS Helper visual identity
+PURPLE = 0x8B5CF6
+DARK_PURPLE = 0x6D28D9
+GOLD = 0xF2C879
+GREEN = 0x57F287
+RED = 0xED4245
+GREY = 0x99AAB5
+
+FOOTER = "RSS Helper  •  Made by data"
 
 intents = discord.Intents.default()
 
@@ -31,27 +43,60 @@ class RSSHelper(commands.Bot):
         await self.tree.sync(guild=guild)
 
     async def on_ready(self):
-        print(f"RSS Helper online as {self.user}")
-        print(f"Connected to {len(self.guilds)} server(s).")
+        print("--------------------------------")
+        print("RSS HELPER")
+        print("--------------------------------")
+        print(f"Logged in as: {self.user}")
+        print(f"Bot ID: {self.user.id}")
+        print(f"Connected servers: {len(self.guilds)}")
+        print("--------------------------------")
 
 
 bot = RSSHelper()
 
 
-def make_embed(title, description, color=0x8B5CF6):
+# ---------------------------------
+# EMBED DESIGN SYSTEM
+# ---------------------------------
+
+def make_embed(
+    title,
+    description=None,
+    color=PURPLE,
+    fields=None,
+    interaction=None
+):
     embed = discord.Embed(
         title=title,
         description=description,
-        color=color
+        color=color,
+        timestamp=datetime.now(timezone.utc)
     )
-    embed.set_footer(text="RSS Helper • Made by data")
+
+    embed.set_footer(text=FOOTER)
+
+    if interaction and interaction.user:
+        embed.set_author(
+            name="RSS Helper • Support System",
+            icon_url=interaction.client.user.display_avatar.url
+        )
+
+    if fields:
+        for name, value, inline in fields:
+            embed.add_field(
+                name=name,
+                value=value,
+                inline=inline
+            )
+
     return embed
 
 
 def is_staff(interaction: discord.Interaction):
-    if not interaction.guild or not isinstance(
-        interaction.user, discord.Member
-    ):
+    if not interaction.guild:
+        return False
+
+    if not isinstance(interaction.user, discord.Member):
         return False
 
     member = interaction.user
@@ -70,50 +115,109 @@ def is_staff(interaction: discord.Interaction):
     return False
 
 
-class SupportModal(discord.ui.Modal, title="Create a Support Request"):
-    subject = discord.ui.TextInput(
-        label="What do you need help with?",
-        placeholder="Briefly describe your issue",
-        max_length=100
-    )
+def clean_name(name):
+    name = re.sub(r"[^a-zA-Z0-9-]", "-", name.lower())
+    name = re.sub(r"-+", "-", name).strip("-")
+    return name[:70] or "member"
 
-    details = discord.ui.TextInput(
-        label="Explain your issue",
-        placeholder="Include the details that will help our staff assist you.",
-        style=discord.TextStyle.paragraph,
-        max_length=1500
-    )
+
+# ---------------------------------
+# SUPPORT REQUEST MODAL
+# ---------------------------------
+
+class SupportModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="RSS Helper • Support Request")
+
+        self.subject = discord.ui.TextInput(
+            label="Request subject",
+            placeholder="What do you need help with?",
+            max_length=100
+        )
+
+        self.details = discord.ui.TextInput(
+            label="Describe your issue",
+            placeholder="Provide details so our staff can assist you.",
+            style=discord.TextStyle.paragraph,
+            max_length=1500
+        )
+
+        self.add_item(self.subject)
+        self.add_item(self.details)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(
+            ephemeral=True,
+            thinking=True
+        )
+
+        if not interaction.guild:
+            await interaction.followup.send(
+                "Support requests must be created inside the support server.",
+                ephemeral=True
+            )
+            return
 
         channel = interaction.guild.get_channel(SUPPORT_CHANNEL_ID)
 
+        if channel is None:
+            try:
+                channel = await interaction.guild.fetch_channel(
+                    SUPPORT_CHANNEL_ID
+                )
+            except discord.HTTPException:
+                channel = None
+
         if not isinstance(channel, discord.TextChannel):
             await interaction.followup.send(
-                "The support channel isn't configured correctly. "
+                "The support channel is not configured correctly. "
                 "Please contact a server administrator.",
                 ephemeral=True
             )
             return
 
-        embed = make_embed(
+        request_embed = make_embed(
             "New Support Request",
             (
-                f"**Member:** {interaction.user.mention}\n"
-                f"**Subject:** {self.subject.value}\n\n"
-                f"**Details:**\n{self.details.value}\n\n"
-                "**Status:** 🟡 Pending\n\n"
-                "A staff member will assist you here."
+                "A new support request has been submitted.\n"
+                "Please review the information below."
             ),
-            0xF2C879
+            GOLD,
+            fields=[
+                (
+                    "Member",
+                    f"{interaction.user.mention}\n"
+                    f"`{interaction.user.id}`",
+                    True
+                ),
+                (
+                    "Request Status",
+                    "🟡 Pending",
+                    True
+                ),
+                (
+                    "Subject",
+                    self.subject.value,
+                    False
+                ),
+                (
+                    "Description",
+                    self.details.value,
+                    False
+                )
+            ],
+            interaction=interaction
+        )
+
+        request_embed.set_thumbnail(
+            url=interaction.user.display_avatar.url
         )
 
         try:
-            starter = await channel.send(embed=embed)
+            starter = await channel.send(embed=request_embed)
 
             thread = await starter.create_thread(
-                name=f"support-{interaction.user.name}"[:100],
+                name=f"support-{clean_name(interaction.user.name)}",
                 auto_archive_duration=1440
             )
 
@@ -122,41 +226,96 @@ class SupportModal(discord.ui.Modal, title="Create a Support Request"):
                 if STAFF_ROLE_ID else ""
             )
 
-            await thread.send(
-                content=staff_mention,
-                embed=make_embed(
-                    "Support Request Opened",
+            welcome_embed = make_embed(
+                "Your Support Request Is Open",
+                (
+                    f"Welcome {interaction.user.mention}.\n\n"
+                    "Your request has been successfully submitted "
+                    "to the RSS Helper support team."
+                ),
+                PURPLE,
+                fields=[
                     (
-                        f"Hello {interaction.user.mention}!\n\n"
-                        "Your support request has been successfully opened.\n\n"
-                        "**What happens next?**\n"
-                        "Please explain anything else you need help with "
-                        "in this thread.\n\n"
-                        "When your issue is resolved, a staff member can "
-                        "use `/solved` to mark it as solved."
+                        "Next Steps",
+                        "Please provide any additional information "
+                        "in this thread.",
+                        False
                     ),
-                    0x8B5CF6
-                )
+                    (
+                        "Request Status",
+                        "🟡 Waiting for staff assistance",
+                        False
+                    ),
+                    (
+                        "Need More Help?",
+                        "You can continue replying here until your "
+                        "issue has been resolved.",
+                        False
+                    )
+                ],
+                interaction=interaction
+            )
+
+            await thread.send(
+                content=staff_mention or None,
+                embed=welcome_embed
+            )
+
+            success_embed = make_embed(
+                "Request Successfully Created",
+                (
+                    "Your support request has been sent.\n\n"
+                    f"**Support Thread:** {thread.mention}\n"
+                    "**Status:** Pending\n\n"
+                    "Our staff team will assist you when available."
+                ),
+                GREEN,
+                interaction=interaction
             )
 
             await interaction.followup.send(
-                f"Your support request has been created: {thread.mention}",
+                embed=success_embed,
                 ephemeral=True
+            )
+
+            print(
+                f"[SUPPORT] Request created by "
+                f"{interaction.user} ({interaction.user.id})"
             )
 
         except discord.Forbidden:
             await interaction.followup.send(
-                "I don't have permission to create support threads. "
-                "Please contact an administrator.",
-                ephemeral=True
-            )
-        except discord.HTTPException:
-            await interaction.followup.send(
-                "Discord couldn't create your support request. "
-                "Please try again later.",
+                embed=make_embed(
+                    "Permission Error",
+                    (
+                        "RSS Helper cannot create the support request.\n\n"
+                        "Please ask an administrator to check the bot's "
+                        "channel and thread permissions."
+                    ),
+                    RED
+                ),
                 ephemeral=True
             )
 
+        except discord.HTTPException as error:
+            print(f"[SUPPORT ERROR] {error}")
+
+            await interaction.followup.send(
+                embed=make_embed(
+                    "Request Could Not Be Created",
+                    (
+                        "Discord could not process your request.\n"
+                        "Please try again later."
+                    ),
+                    RED
+                ),
+                ephemeral=True
+            )
+
+
+# ---------------------------------
+# SUPPORT COMMAND
+# ---------------------------------
 
 @bot.tree.command(
     name="support",
@@ -165,13 +324,17 @@ class SupportModal(discord.ui.Modal, title="Create a Support Request"):
 async def support(interaction: discord.Interaction):
     if not interaction.guild:
         await interaction.response.send_message(
-            "Use this command inside the support server.",
+            "Please use this command inside the support server.",
             ephemeral=True
         )
         return
 
     await interaction.response.send_modal(SupportModal())
 
+
+# ---------------------------------
+# REOPEN SUPPORT REQUEST
+# ---------------------------------
 
 @bot.tree.command(
     name="unsolve",
@@ -180,14 +343,18 @@ async def support(interaction: discord.Interaction):
 async def unsolve(interaction: discord.Interaction):
     if not is_staff(interaction):
         await interaction.response.send_message(
-            "You don't have permission to use this command.",
+            embed=make_embed(
+                "Access Denied",
+                "You do not have permission to use this staff command.",
+                RED
+            ),
             ephemeral=True
         )
         return
 
     if not isinstance(interaction.channel, discord.Thread):
         await interaction.response.send_message(
-            "Use this command inside a support thread.",
+            "This command must be used inside a support thread.",
             ephemeral=True
         )
         return
@@ -195,32 +362,46 @@ async def unsolve(interaction: discord.Interaction):
     await interaction.response.defer()
 
     try:
-        await interaction.channel.edit(archived=False, locked=False)
+        await interaction.channel.edit(
+            archived=False,
+            locked=False
+        )
 
         await interaction.channel.send(
             embed=make_embed(
-                "Post Successfully Unsolved",
+                "Support Request Reopened",
                 (
-                    "Please send a message here explaining what you "
-                    "still need help with.\n\n"
-                    "When the issue is resolved, staff may use "
-                    "`/solved` to mark it as solved."
+                    f"This request was reopened by {interaction.user.mention}.\n\n"
+                    "The member can continue the conversation here.\n\n"
+                    "**Status:** 🟡 Pending"
                 ),
-                0x8B5CF6
+                PURPLE
             )
         )
 
         await interaction.followup.send(
-            "Support request reopened.",
+            embed=make_embed(
+                "Request Reopened",
+                "The support thread is now open again.",
+                GREEN
+            ),
             ephemeral=True
         )
 
     except discord.Forbidden:
         await interaction.followup.send(
-            "I don't have permission to reopen this thread.",
+            embed=make_embed(
+                "Permission Error",
+                "I cannot reopen this thread. Check my permissions.",
+                RED
+            ),
             ephemeral=True
         )
 
+
+# ---------------------------------
+# MARK SUPPORT REQUEST AS SOLVED
+# ---------------------------------
 
 @bot.tree.command(
     name="solved",
@@ -229,14 +410,18 @@ async def unsolve(interaction: discord.Interaction):
 async def solved(interaction: discord.Interaction):
     if not is_staff(interaction):
         await interaction.response.send_message(
-            "You don't have permission to use this command.",
+            embed=make_embed(
+                "Access Denied",
+                "You do not have permission to use this staff command.",
+                RED
+            ),
             ephemeral=True
         )
         return
 
     if not isinstance(interaction.channel, discord.Thread):
         await interaction.response.send_message(
-            "Use this command inside a support thread.",
+            "This command must be used inside a support thread.",
             ephemeral=True
         )
         return
@@ -246,13 +431,14 @@ async def solved(interaction: discord.Interaction):
     try:
         await interaction.channel.send(
             embed=make_embed(
-                "Support Request Solved",
+                "Support Request Resolved",
                 (
-                    "This issue has been marked as solved by "
-                    f"{interaction.user.mention}.\n\n"
-                    "If you still need help, contact the staff team."
+                    "This support request has been marked as resolved.\n\n"
+                    f"**Handled by:** {interaction.user.mention}\n"
+                    "**Status:** 🟢 Solved\n\n"
+                    "Thank you for using RSS Helper."
                 ),
-                0x57F287
+                GREEN
             )
         )
 
@@ -262,16 +448,28 @@ async def solved(interaction: discord.Interaction):
         )
 
         await interaction.followup.send(
-            "Support request marked as solved.",
+            embed=make_embed(
+                "Request Closed",
+                "The support request has been marked as solved.",
+                GREEN
+            ),
             ephemeral=True
         )
 
     except discord.Forbidden:
         await interaction.followup.send(
-            "I don't have permission to close this thread.",
+            embed=make_embed(
+                "Permission Error",
+                "I cannot close this thread. Check my permissions.",
+                RED
+            ),
             ephemeral=True
         )
 
+
+# ---------------------------------
+# PING COMMAND
+# ---------------------------------
 
 @bot.tree.command(
     name="ping",
@@ -280,37 +478,16 @@ async def solved(interaction: discord.Interaction):
 async def ping(interaction: discord.Interaction):
     latency = round(bot.latency * 1000)
 
-    await interaction.response.send_message(
-        embed=make_embed(
-            "RSS Helper is Online",
-            (
-                "The bot is responding successfully.\n\n"
-                f"**Latency:** {latency} ms\n"
-                "**Status:** 🟢 Operational"
-            ),
-            0x57F287
-        ),
-        ephemeral=True
-    )
-
-
-@bot.tree.command(
-    name="help",
-    description="See RSS Helper commands."
-)
-async def help_command(interaction: discord.Interaction):
     embed = make_embed(
-        "RSS Helper — Help Centre",
-        (
-            "**Member Commands**\n"
-            "`/support` — Open a support request.\n"
-            "`/ping` — Check bot status.\n\n"
-            "**Staff Commands**\n"
-            "`/unsolve` — Reopen a support request.\n"
-            "`/solved` — Mark a request as solved.\n\n"
-            "Need assistance? Open a support request "
-            "and our staff will help."
-        )
+        "RSS Helper • System Status",
+        "The bot is online and responding to Discord.",
+        GREEN,
+        fields=[
+            ("Connection", "🟢 Operational", True),
+            ("Latency", f"`{latency} ms`", True),
+            ("Service", "RSS Helper", True)
+        ],
+        interaction=interaction
     )
 
     await interaction.response.send_message(
@@ -319,9 +496,94 @@ async def help_command(interaction: discord.Interaction):
     )
 
 
+# ---------------------------------
+# HELP CENTRE
+# ---------------------------------
+
+@bot.tree.command(
+    name="help",
+    description="View RSS Helper commands and information."
+)
+async def help_command(interaction: discord.Interaction):
+    embed = make_embed(
+        "RSS Helper • Help Centre",
+        (
+            "Welcome to the RSS Helper command centre.\n"
+            "Below are the commands currently available."
+        ),
+        PURPLE,
+        fields=[
+            (
+                "Member Commands",
+                (
+                    "`/support` — Create a support request.\n"
+                    "`/ping` — Check the bot's status."
+                ),
+                False
+            ),
+            (
+                "Staff Commands",
+                (
+                    "`/solved` — Close a solved support request.\n"
+                    "`/unsolve` — Reopen a support request."
+                ),
+                False
+            ),
+            (
+                "Support Information",
+                (
+                    "Need assistance? Use `/support` to contact "
+                    "the support team."
+                ),
+                False
+            )
+        ],
+        interaction=interaction
+    )
+
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True
+    )
+
+
+# ---------------------------------
+# ERROR HANDLING
+# ---------------------------------
+
 @bot.event
 async def on_command_error(ctx, error):
-    print(f"Prefix command error: {error}")
+    print(f"[PREFIX COMMAND ERROR] {error}")
 
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError
+):
+    print(f"[SLASH COMMAND ERROR] {error}")
+
+    message = (
+        "An unexpected error occurred while processing your command."
+    )
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                message,
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                message,
+                ephemeral=True
+            )
+    except discord.HTTPException:
+        pass
+
+
+# ---------------------------------
+# START BOT
+# ---------------------------------
 
 bot.run(TOKEN)
