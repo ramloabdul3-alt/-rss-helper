@@ -1,6 +1,7 @@
-
 import os
 import re
+import time
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -25,6 +26,12 @@ RED = 0xED4245
 
 FOOTER = "RSS Helper  •  Made by data"
 
+# How long after /solved the thread auto-closes (seconds)
+AUTO_CLOSE_SECONDS = 3600  # 1 hour. Use 86400 for 24 hours.
+
+# thread_id -> pending auto-close task
+close_tasks: dict[int, asyncio.Task] = {}
+
 intents = discord.Intents.default()
 
 
@@ -34,11 +41,17 @@ class RSSHelper(commands.Bot):
             command_prefix="!",
             intents=intents
         )
+        self.cmd_mentions = {}
+
+    def cmd(self, name):
+        """Clickable command mention like </solved:123>, with a fallback."""
+        return self.cmd_mentions.get(name, f"`/{name}`")
 
     async def setup_hook(self):
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
+        synced = await self.tree.sync(guild=guild)
+        self.cmd_mentions = {c.name: c.mention for c in synced}
 
     async def on_ready(self):
         print("--------------------------------")
@@ -90,6 +103,15 @@ def make_embed(
     return embed
 
 
+def simple_embed(title, description, color):
+    """Clean Sapphire-style embed: just a title, text and a colour bar."""
+    return discord.Embed(
+        title=title,
+        description=description,
+        color=color
+    )
+
+
 def is_staff(interaction: discord.Interaction):
     if not interaction.guild:
         return False
@@ -117,6 +139,19 @@ def clean_name(name):
     name = re.sub(r"[^a-zA-Z0-9-]", "-", name.lower())
     name = re.sub(r"-+", "-", name).strip("-")
     return name[:70] or "member"
+
+
+async def auto_close(thread: discord.Thread, delay: int):
+    try:
+        await asyncio.sleep(delay)
+        await thread.edit(archived=True, locked=True)
+    except asyncio.CancelledError:
+        raise
+    except discord.HTTPException as error:
+        print(f"[AUTO CLOSE ERROR] {error}")
+    finally:
+        if close_tasks.get(thread.id) is asyncio.current_task():
+            close_tasks.pop(thread.id, None)
 
 
 # ---------------------------------
@@ -222,8 +257,6 @@ class SupportModal(discord.ui.Modal):
                 if STAFF_ROLE_ID else None
             )
 
-            # No welcome embed is sent into the support thread.
-            # Staff are notified, and the member gets the thread link privately.
             if staff_mention:
                 await thread.send(
                     content=f"{staff_mention} A new support request is waiting."
@@ -299,83 +332,6 @@ async def support(interaction: discord.Interaction):
 
 
 # ---------------------------------
-# REOPEN SUPPORT REQUEST
-# ---------------------------------
-
-@bot.tree.command(
-    name="unsolve",
-    description="Reopen a solved support request."
-)
-async def unsolve(interaction: discord.Interaction):
-    if not is_staff(interaction):
-        await interaction.response.send_message(
-            embed=make_embed(
-                "Access Denied",
-                "You do not have permission to use this staff command.",
-                RED
-            ),
-            ephemeral=True
-        )
-        return
-
-    if not isinstance(interaction.channel, discord.Thread):
-        await interaction.response.send_message(
-            "This command must be used inside a support thread.",
-            ephemeral=True
-        )
-        return
-
-    await interaction.response.defer()
-
-    try:
-        await interaction.channel.edit(
-            archived=False,
-            locked=False
-        )
-
-        await interaction.channel.send(
-            embed=make_embed(
-                "Support Request Reopened",
-                (
-                    f"This request was reopened by {interaction.user.mention}.\n\n"
-                    "The member can continue the conversation here."
-                ),
-                PURPLE,
-                fields=[
-                    ("Request Status", "🟡 Pending", True),
-                    ("Reopened By", interaction.user.mention, True)
-                ]
-            )
-        )
-
-        await interaction.followup.send(
-            embed=make_embed(
-                "Request Reopened",
-                "The support thread is now open again.",
-                GREEN
-            ),
-            ephemeral=True
-        )
-
-    except discord.Forbidden:
-        await interaction.followup.send(
-            embed=make_embed(
-                "Permission Error",
-                "I cannot reopen this thread. Check my permissions.",
-                RED
-            ),
-            ephemeral=True
-        )
-
-    except discord.HTTPException as error:
-        print(f"[UNSOLVE ERROR] {error}")
-        await interaction.followup.send(
-            "Discord could not reopen this support thread.",
-            ephemeral=True
-        )
-
-
-# ---------------------------------
 # MARK SUPPORT REQUEST AS SOLVED
 # ---------------------------------
 
@@ -395,93 +351,86 @@ async def solved(interaction: discord.Interaction):
         )
         return
 
-    if not isinstance(interaction.channel, discord.Thread):
+    thread = interaction.channel
+
+    if not isinstance(thread, discord.Thread):
         await interaction.response.send_message(
             "This command must be used inside a support thread.",
             ephemeral=True
         )
         return
 
-    await interaction.response.defer()
+    close_at = int(time.time()) + AUTO_CLOSE_SECONDS
+
+    embed = simple_embed(
+        "Marked as Solved",
+        f"Auto closes <t:{close_at}:R>. "
+        f"Use {bot.cmd('unsolve')} to cancel.",
+        GREEN
+    )
+
+    # Sent as the direct response, so Discord shows "X used /solved" above it
+    await interaction.response.send_message(embed=embed)
+
+    old_task = close_tasks.pop(thread.id, None)
+    if old_task:
+        old_task.cancel()
+
+    close_tasks[thread.id] = asyncio.create_task(
+        auto_close(thread, AUTO_CLOSE_SECONDS)
+    )
+
+    print(
+        f"[SOLVED] Thread {thread.id} marked solved "
+        f"by {interaction.user} ({interaction.user.id})"
+    )
+
+
+# ---------------------------------
+# CANCEL AUTO-CLOSE / REOPEN
+# ---------------------------------
+
+@bot.tree.command(
+    name="unsolve",
+    description="Cancel the auto close and reopen a support request."
+)
+async def unsolve(interaction: discord.Interaction):
+    if not is_staff(interaction):
+        await interaction.response.send_message(
+            embed=make_embed(
+                "Access Denied",
+                "You do not have permission to use this staff command.",
+                RED
+            ),
+            ephemeral=True
+        )
+        return
+
+    thread = interaction.channel
+
+    if not isinstance(thread, discord.Thread):
+        await interaction.response.send_message(
+            "This command must be used inside a support thread.",
+            ephemeral=True
+        )
+        return
+
+    task = close_tasks.pop(thread.id, None)
+    if task:
+        task.cancel()
+
+    await interaction.response.send_message(
+        embed=simple_embed(
+            "Marked as Unsolved",
+            "Auto close cancelled. This request is open again.",
+            PURPLE
+        )
+    )
 
     try:
-        solved_embed = make_embed(
-            "Support Request Solved",
-            (
-                "This support request has been successfully resolved.\n\n"
-                "Thank you for contacting the RSS Helper support team."
-            ),
-            GREEN,
-            fields=[
-                (
-                    "Resolution Status",
-                    "🟢 **SOLVED**",
-                    True
-                ),
-                (
-                    "Handled By",
-                    interaction.user.mention,
-                    True
-                ),
-                (
-                    "Completed",
-                    f"<t:{int(datetime.now(timezone.utc).timestamp())}:F>",
-                    False
-                )
-            ],
-            interaction=interaction
-        )
-
-        solved_embed.set_thumbnail(
-            url=bot.user.display_avatar.url
-        )
-
-        await interaction.channel.send(embed=solved_embed)
-
-        await interaction.channel.edit(
-            archived=True,
-            locked=True
-        )
-
-        await interaction.followup.send(
-            embed=make_embed(
-                "Request Closed",
-                (
-                    "The support request has been marked as solved "
-                    "and the thread has been archived."
-                ),
-                GREEN
-            ),
-            ephemeral=True
-        )
-
-        print(
-            f"[SOLVED] Thread {interaction.channel.id} "
-            f"resolved by {interaction.user} ({interaction.user.id})"
-        )
-
-    except discord.Forbidden:
-        await interaction.followup.send(
-            embed=make_embed(
-                "Permission Error",
-                "I cannot close this thread. Check my permissions.",
-                RED
-            ),
-            ephemeral=True
-        )
-
+        await thread.edit(archived=False, locked=False)
     except discord.HTTPException as error:
-        print(f"[SOLVED ERROR] {error}")
-
-        await interaction.followup.send(
-            embed=make_embed(
-                "Request Could Not Be Closed",
-                "Discord could not complete this action. "
-                "Please check the thread permissions.",
-                RED
-            ),
-            ephemeral=True
-        )
+        print(f"[UNSOLVE ERROR] {error}")
 
 
 # ---------------------------------
@@ -541,8 +490,8 @@ async def help_command(interaction: discord.Interaction):
             (
                 "Staff Commands",
                 (
-                    "`/solved` — Close a solved support request.\n"
-                    "`/unsolve` — Reopen a support request."
+                    "`/solved` — Mark a request as solved.\n"
+                    "`/unsolve` — Cancel auto close and reopen."
                 ),
                 False
             ),
