@@ -449,7 +449,6 @@ async def before_inactivity_check():
 # ---------------------------------
 # SUPPORT REQUEST MODAL
 # ---------------------------------
-
 class SupportModal(discord.ui.Modal):
     def __init__(self):
         super().__init__(title="RSS Helper • Bug Report")
@@ -495,29 +494,28 @@ class SupportModal(discord.ui.Modal):
 
         if not isinstance(forum, discord.ForumChannel):
             await interaction.followup.send(
-                "The support channel is not configured correctly. "
-                "It must be a forum channel. "
-                "Please contact a server administrator.",
+                view=support_card(
+                    "Support Not Set Up",
+                    "The support channel is not configured correctly. "
+                    "It must be a forum channel.\n"
+                    "Please contact a server administrator.",
+                    RED
+                ),
                 ephemeral=True
             )
             return
 
         unsolved_tag = find_tag(forum, UNSOLVED_TAG_NAME)
 
-                unsolved_tag = find_tag(forum, UNSOLVED_TAG_NAME)
-
         if unsolved_tag is None or find_tag(forum, SOLVED_TAG_NAME) is None:
             seen = ", ".join(f"`{t.name}`" for t in forum.available_tags) or "none"
             await interaction.followup.send(
-                embed=make_embed(
+                view=support_card(
                     "Forum Tags Missing",
-                    (
-                        f"The support forum needs two tags named "
-                        f"**{SOLVED_TAG_NAME}** and **{UNSOLVED_TAG_NAME}**.\n\n"
-                        f"**Forum:** {forum.mention}\n"
-                        f"**Tags I can see:** {seen}\n\n"
-                        "Please ask an administrator to add them."
-                    ),
+                    f"The support forum needs two tags named "
+                    f"**{SOLVED_TAG_NAME}** and **{UNSOLVED_TAG_NAME}**.\n\n"
+                    f"**Tags I can see:** {seen}\n\n"
+                    "Please ask an administrator to add them.",
                     RED
                 ),
                 ephemeral=True
@@ -573,20 +571,15 @@ class SupportModal(discord.ui.Modal):
                     content=f"<@&{STAFF_ROLE_ID}> A new support request is waiting."
                 )
 
-            success_embed = make_embed(
-                "Request Successfully Created",
-                (
-                    "Your support request has been sent.\n\n"
-                    f"**Support Post:** {thread.mention}\n"
-                    "**Status:** 🔴 Unsolved\n\n"
-                    "Our staff team will assist you when available."
-                ),
-                GREEN,
-                interaction=interaction
-            )
-
             await interaction.followup.send(
-                embed=success_embed,
+                view=support_card(
+                    "Request Created",
+                    "Your request has been sent to our staff team.\n"
+                    "You'll get a reply in your post as soon as possible.",
+                    GREEN,
+                    button_label="Open post",
+                    button_url=thread.jump_url
+                ),
                 ephemeral=True
             )
 
@@ -597,13 +590,11 @@ class SupportModal(discord.ui.Modal):
 
         except discord.Forbidden:
             await interaction.followup.send(
-                embed=make_embed(
+                view=support_card(
                     "Permission Error",
-                    (
-                        "RSS Helper cannot create the support request.\n\n"
-                        "Please ask an administrator to check the bot's "
-                        "forum and post permissions."
-                    ),
+                    "RSS Helper cannot create the support request.\n"
+                    "Please ask an administrator to check the bot's "
+                    "forum and post permissions.",
                     RED
                 ),
                 ephemeral=True
@@ -613,7 +604,7 @@ class SupportModal(discord.ui.Modal):
             print(f"[SUPPORT ERROR] {error}")
 
             await interaction.followup.send(
-                embed=make_embed(
+                view=support_card(
                     "Request Could Not Be Created",
                     "Discord could not process your request. "
                     "Please try again later.",
@@ -621,8 +612,6 @@ class SupportModal(discord.ui.Modal):
                 ),
                 ephemeral=True
             )
-
-
 # ---------------------------------
 # SUPPORT COMMAND
 # ---------------------------------
