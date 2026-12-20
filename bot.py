@@ -17,13 +17,11 @@ STAFF_ROLE_ID = int(os.getenv("STAFF_ROLE_ID", "0"))
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN is missing.")
 
-# RSS Helper visual identity
+# RSS Helper branding
 PURPLE = 0x8B5CF6
-DARK_PURPLE = 0x6D28D9
 GOLD = 0xF2C879
 GREEN = 0x57F287
 RED = 0xED4245
-GREY = 0x99AAB5
 
 FOOTER = "RSS Helper  •  Made by data"
 
@@ -75,7 +73,7 @@ def make_embed(
 
     embed.set_footer(text=FOOTER)
 
-    if interaction and interaction.user:
+    if interaction and interaction.client.user:
         embed.set_author(
             name="RSS Helper • Support System",
             icon_url=interaction.client.user.display_avatar.url
@@ -178,10 +176,8 @@ class SupportModal(discord.ui.Modal):
 
         request_embed = make_embed(
             "New Support Request",
-            (
-                "A new support request has been submitted.\n"
-                "Please review the information below."
-            ),
+            "A new support request has been submitted. "
+            "Please review the information below.",
             GOLD,
             fields=[
                 (
@@ -223,50 +219,22 @@ class SupportModal(discord.ui.Modal):
 
             staff_mention = (
                 f"<@&{STAFF_ROLE_ID}>"
-                if STAFF_ROLE_ID else ""
+                if STAFF_ROLE_ID else None
             )
 
-            welcome_embed = make_embed(
-                "Your Support Request Is Open",
-                (
-                    f"Welcome {interaction.user.mention}.\n\n"
-                    "Your request has been successfully submitted "
-                    "to the RSS Helper support team."
-                ),
-                PURPLE,
-                fields=[
-                    (
-                        "Next Steps",
-                        "Please provide any additional information "
-                        "in this thread.",
-                        False
-                    ),
-                    (
-                        "Request Status",
-                        "🟡 Waiting for staff assistance",
-                        False
-                    ),
-                    (
-                        "Need More Help?",
-                        "You can continue replying here until your "
-                        "issue has been resolved.",
-                        False
-                    )
-                ],
-                interaction=interaction
-            )
-
-            await thread.send(
-                content=staff_mention or None,
-                embed=welcome_embed
-            )
+            # No welcome embed is sent into the support thread.
+            # Staff are notified, and the member gets the thread link privately.
+            if staff_mention:
+                await thread.send(
+                    content=f"{staff_mention} A new support request is waiting."
+                )
 
             success_embed = make_embed(
                 "Request Successfully Created",
                 (
                     "Your support request has been sent.\n\n"
                     f"**Support Thread:** {thread.mention}\n"
-                    "**Status:** Pending\n\n"
+                    "**Status:** 🟡 Pending\n\n"
                     "Our staff team will assist you when available."
                 ),
                 GREEN,
@@ -303,10 +271,8 @@ class SupportModal(discord.ui.Modal):
             await interaction.followup.send(
                 embed=make_embed(
                     "Request Could Not Be Created",
-                    (
-                        "Discord could not process your request.\n"
-                        "Please try again later."
-                    ),
+                    "Discord could not process your request. "
+                    "Please try again later.",
                     RED
                 ),
                 ephemeral=True
@@ -372,10 +338,13 @@ async def unsolve(interaction: discord.Interaction):
                 "Support Request Reopened",
                 (
                     f"This request was reopened by {interaction.user.mention}.\n\n"
-                    "The member can continue the conversation here.\n\n"
-                    "**Status:** 🟡 Pending"
+                    "The member can continue the conversation here."
                 ),
-                PURPLE
+                PURPLE,
+                fields=[
+                    ("Request Status", "🟡 Pending", True),
+                    ("Reopened By", interaction.user.mention, True)
+                ]
             )
         )
 
@@ -395,6 +364,13 @@ async def unsolve(interaction: discord.Interaction):
                 "I cannot reopen this thread. Check my permissions.",
                 RED
             ),
+            ephemeral=True
+        )
+
+    except discord.HTTPException as error:
+        print(f"[UNSOLVE ERROR] {error}")
+        await interaction.followup.send(
+            "Discord could not reopen this support thread.",
             ephemeral=True
         )
 
@@ -429,18 +405,38 @@ async def solved(interaction: discord.Interaction):
     await interaction.response.defer()
 
     try:
-        await interaction.channel.send(
-            embed=make_embed(
-                "Support Request Resolved",
+        solved_embed = make_embed(
+            "Support Request Solved",
+            (
+                "This support request has been successfully resolved.\n\n"
+                "Thank you for contacting the RSS Helper support team."
+            ),
+            GREEN,
+            fields=[
                 (
-                    "This support request has been marked as resolved.\n\n"
-                    f"**Handled by:** {interaction.user.mention}\n"
-                    "**Status:** 🟢 Solved\n\n"
-                    "Thank you for using RSS Helper."
+                    "Resolution Status",
+                    "🟢 **SOLVED**",
+                    True
                 ),
-                GREEN
-            )
+                (
+                    "Handled By",
+                    interaction.user.mention,
+                    True
+                ),
+                (
+                    "Completed",
+                    f"<t:{int(datetime.now(timezone.utc).timestamp())}:F>",
+                    False
+                )
+            ],
+            interaction=interaction
         )
+
+        solved_embed.set_thumbnail(
+            url=bot.user.display_avatar.url
+        )
+
+        await interaction.channel.send(embed=solved_embed)
 
         await interaction.channel.edit(
             archived=True,
@@ -450,10 +446,18 @@ async def solved(interaction: discord.Interaction):
         await interaction.followup.send(
             embed=make_embed(
                 "Request Closed",
-                "The support request has been marked as solved.",
+                (
+                    "The support request has been marked as solved "
+                    "and the thread has been archived."
+                ),
                 GREEN
             ),
             ephemeral=True
+        )
+
+        print(
+            f"[SOLVED] Thread {interaction.channel.id} "
+            f"resolved by {interaction.user} ({interaction.user.id})"
         )
 
     except discord.Forbidden:
@@ -461,6 +465,19 @@ async def solved(interaction: discord.Interaction):
             embed=make_embed(
                 "Permission Error",
                 "I cannot close this thread. Check my permissions.",
+                RED
+            ),
+            ephemeral=True
+        )
+
+    except discord.HTTPException as error:
+        print(f"[SOLVED ERROR] {error}")
+
+        await interaction.followup.send(
+            embed=make_embed(
+                "Request Could Not Be Closed",
+                "Discord could not complete this action. "
+                "Please check the thread permissions.",
                 RED
             ),
             ephemeral=True
