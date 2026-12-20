@@ -4,7 +4,7 @@ import time
 import asyncio
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from datetime import datetime, timezone
 
@@ -26,11 +26,18 @@ RED = 0xED4245
 
 FOOTER = "RSS Helper  •  Made by data"
 
-# How long after /solved the thread auto-closes (seconds)
-AUTO_CLOSE_SECONDS = 3600  # 1 hour. Use 86400 for 24 hours.
+# ---- Timers (seconds) ----
+AUTO_CLOSE_SECONDS = 3600        # after "solved", thread closes (1 hour)
+INACTIVITY_SECONDS = 86400       # silence before the check-in card (24 hours)
+FOLLOWUP_WAIT_SECONDS = 86400    # wait after the card before auto-solving (24 hours)
+CHECK_EVERY_MINUTES = 15         # how often the bot scans threads
+# Tip: set the two 86400 values to 60 to test quickly.
 
 # thread_id -> pending auto-close task
 close_tasks: dict[int, asyncio.Task] = {}
+
+# thread_id -> (timeout task, the check-in card message)
+pending_followups: dict[int, tuple] = {}
 
 intents = discord.Intents.default()
 
@@ -52,6 +59,21 @@ class RSSHelper(commands.Bot):
         self.tree.copy_global_to(guild=guild)
         synced = await self.tree.sync(guild=guild)
         self.cmd_mentions = {c.name: c.mention for c in synced}
+
+        if not inactivity_check.is_running():
+            inactivity_check.start()
+
+    async def on_message(self, message):
+        # If the member replies, remove the pending check-in card
+        if not message.author.bot and isinstance(message.channel, discord.Thread):
+            entry = cancel_followup(message.channel.id)
+            if entry:
+                try:
+                    await entry[1].delete()
+                except discord.HTTPException:
+                    pass
+
+        await self.process_commands(message)
 
     async def on_ready(self):
         print("--------------------------------")
@@ -106,8 +128,7 @@ def make_embed(
 def status_card(title, text, color):
     """
     Sapphire-style card: coloured side bar, bold title,
-    divider line, then the text underneath.
-    (Needs discord.py 2.6+)
+    divider line, then the text underneath. (Needs discord.py 2.6+)
     """
     view = discord.ui.LayoutView()
 
@@ -118,6 +139,15 @@ def status_card(title, text, color):
 
     view.add_item(container)
     return view
+
+
+def solved_card(close_at):
+    return status_card(
+        "Marked as Solved",
+        f"Auto closes <t:{close_at}:R>. "
+        f"Use {bot.cmd('unsolve')} to cancel.",
+        GREEN
+    )
 
 
 def is_staff(interaction: discord.Interaction):
@@ -149,6 +179,10 @@ def clean_name(name):
     return name[:70] or "member"
 
 
+# ---------------------------------
+# AUTO-CLOSE HELPERS
+# ---------------------------------
+
 async def auto_close(thread: discord.Thread, delay: int):
     try:
         await asyncio.sleep(delay)
@@ -160,6 +194,204 @@ async def auto_close(thread: discord.Thread, delay: int):
     finally:
         if close_tasks.get(thread.id) is asyncio.current_task():
             close_tasks.pop(thread.id, None)
+
+
+def start_auto_close(thread: discord.Thread):
+    old_task = close_tasks.pop(thread.id, None)
+    if old_task:
+        old_task.cancel()
+
+    close_tasks[thread.id] = asyncio.create_task(
+        auto_close(thread, AUTO_CLOSE_SECONDS)
+    )
+
+
+# ---------------------------------
+# INACTIVITY CHECK-IN CARD
+# ---------------------------------
+
+def cancel_followup(thread_id: int):
+    entry = pending_followups.pop(thread_id, None)
+    if entry:
+        entry[0].cancel()
+    return entry
+
+
+async def get_thread_owner_id(thread: discord.Thread):
+    """Finds who opened the request, from the starter message."""
+    parent = thread.parent
+    if parent is None:
+        return None
+
+    try:
+        starter = await parent.fetch_message(thread.id)
+    except discord.HTTPException:
+        return None
+
+    if starter.embeds and starter.embeds[0].fields:
+        match = re.search(r"`(\d{15,25})`", starter.embeds[0].fields[0].value)
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+class FollowUpRow(discord.ui.ActionRow):
+    def __init__(self, thread: discord.Thread, user_id: int):
+        super().__init__()
+        self.thread = thread
+        self.user_id = user_id
+
+    def can_use(self, interaction: discord.Interaction):
+        return interaction.user.id == self.user_id or is_staff(interaction)
+
+    @discord.ui.button(
+        label="Issue Resolved",
+        style=discord.ButtonStyle.success
+    )
+    async def resolved(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+        if not self.can_use(interaction):
+            await interaction.response.send_message(
+                "Only the person who opened this request or staff "
+                "can use these buttons.",
+                ephemeral=True
+            )
+            return
+
+        cancel_followup(self.thread.id)
+        close_at = int(time.time()) + AUTO_CLOSE_SECONDS
+
+        await interaction.response.edit_message(view=solved_card(close_at))
+        start_auto_close(self.thread)
+
+    @discord.ui.button(
+        label="Still need help",
+        style=discord.ButtonStyle.danger
+    )
+    async def still_need_help(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+        if not self.can_use(interaction):
+            await interaction.response.send_message(
+                "Only the person who opened this request or staff "
+                "can use these buttons.",
+                ephemeral=True
+            )
+            return
+
+        cancel_followup(self.thread.id)
+
+        await interaction.response.edit_message(
+            view=status_card(
+                "Still Need Help",
+                "Thanks for letting us know. "
+                "Our staff team will get back to you soon.",
+                PURPLE
+            )
+        )
+
+        if STAFF_ROLE_ID:
+            await self.thread.send(
+                f"<@&{STAFF_ROLE_ID}> {interaction.user.mention} "
+                f"still needs help."
+            )
+
+
+class FollowUpView(discord.ui.LayoutView):
+    def __init__(self, thread: discord.Thread, user_id: int):
+        super().__init__(timeout=None)
+
+        hours = INACTIVITY_SECONDS // 3600
+
+        container = discord.ui.Container(
+            discord.ui.TextDisplay(
+                f"Hello <@{user_id}>, it seems like your last message "
+                f"was sent more than {hours} hours ago.\n"
+                "If we don't hear back from you we'll assume the issue "
+                "is resolved and mark your post as solved."
+            ),
+            discord.ui.Separator(),
+            FollowUpRow(thread, user_id)
+        )
+
+        self.add_item(container)
+
+
+async def followup_timeout(thread: discord.Thread, message: discord.Message):
+    try:
+        await asyncio.sleep(FOLLOWUP_WAIT_SECONDS)
+    except asyncio.CancelledError:
+        raise
+
+    pending_followups.pop(thread.id, None)
+
+    try:
+        close_at = int(time.time()) + AUTO_CLOSE_SECONDS
+        await message.edit(view=solved_card(close_at))
+        start_auto_close(thread)
+        print(f"[AUTO SOLVED] Thread {thread.id} had no reply")
+    except discord.HTTPException as error:
+        print(f"[FOLLOWUP TIMEOUT ERROR] {error}")
+
+
+async def send_followup(thread: discord.Thread, user_id: int):
+    message = await thread.send(view=FollowUpView(thread, user_id))
+
+    task = asyncio.create_task(followup_timeout(thread, message))
+    pending_followups[thread.id] = (task, message)
+
+
+@tasks.loop(minutes=CHECK_EVERY_MINUTES)
+async def inactivity_check():
+    channel = bot.get_channel(SUPPORT_CHANNEL_ID)
+
+    if not isinstance(channel, discord.TextChannel):
+        return
+
+    for thread in list(channel.threads):
+        try:
+            if thread.archived or thread.locked:
+                continue
+
+            if thread.id in pending_followups or thread.id in close_tasks:
+                continue
+
+            last = None
+            async for message in thread.history(limit=1):
+                last = message
+
+            if last is None:
+                continue
+
+            # Only follow up when staff replied last.
+            # Skip if the bot posted last or the member is waiting on staff.
+            if last.author.bot:
+                continue
+
+            age = (datetime.now(timezone.utc) - last.created_at).total_seconds()
+            if age < INACTIVITY_SECONDS:
+                continue
+
+            owner_id = await get_thread_owner_id(thread)
+            if not owner_id or last.author.id == owner_id:
+                continue
+
+            await send_followup(thread, owner_id)
+            print(f"[FOLLOWUP] Check-in sent in thread {thread.id}")
+
+        except discord.HTTPException as error:
+            print(f"[INACTIVITY ERROR] {error}")
+
+
+@inactivity_check.before_loop
+async def before_inactivity_check():
+    await bot.wait_until_ready()
 
 
 # ---------------------------------
@@ -255,9 +487,10 @@ class SupportModal(discord.ui.Modal):
         try:
             starter = await channel.send(embed=request_embed)
 
+            # 3 days, so threads don't auto-archive before the 24h check-in
             thread = await starter.create_thread(
                 name=f"support-{clean_name(interaction.user.name)}",
-                auto_archive_duration=1440
+                auto_archive_duration=4320
             )
 
             staff_mention = (
@@ -370,23 +603,17 @@ async def solved(interaction: discord.Interaction):
 
     close_at = int(time.time()) + AUTO_CLOSE_SECONDS
 
-    card = status_card(
-        "Marked as Solved",
-        f"Auto closes <t:{close_at}:R>. "
-        f"Use {bot.cmd('unsolve')} to cancel.",
-        GREEN
-    )
-
     # Direct response, so Discord shows "X used /solved" above the card
-    await interaction.response.send_message(view=card)
+    await interaction.response.send_message(view=solved_card(close_at))
 
-    old_task = close_tasks.pop(thread.id, None)
-    if old_task:
-        old_task.cancel()
+    entry = cancel_followup(thread.id)
+    if entry:
+        try:
+            await entry[1].delete()
+        except discord.HTTPException:
+            pass
 
-    close_tasks[thread.id] = asyncio.create_task(
-        auto_close(thread, AUTO_CLOSE_SECONDS)
-    )
+    start_auto_close(thread)
 
     print(
         f"[SOLVED] Thread {thread.id} marked solved "
@@ -426,6 +653,13 @@ async def unsolve(interaction: discord.Interaction):
     task = close_tasks.pop(thread.id, None)
     if task:
         task.cancel()
+
+    entry = cancel_followup(thread.id)
+    if entry:
+        try:
+            await entry[1].delete()
+        except discord.HTTPException:
+            pass
 
     card = status_card(
         "Marked as Unsolved",
