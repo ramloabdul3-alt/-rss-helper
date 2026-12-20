@@ -12,7 +12,7 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = 1582389088592330782
-SUPPORT_CHANNEL_ID = int(os.getenv("SUPPORT_CHANNEL_ID", "0"))
+SUPPORT_CHANNEL_ID = int(os.getenv("SUPPORT_CHANNEL_ID", "0"))  # the FORUM channel ID
 STAFF_ROLE_ID = int(os.getenv("STAFF_ROLE_ID", "0"))
 
 if not TOKEN:
@@ -26,11 +26,15 @@ RED = 0xED4245
 
 FOOTER = "RSS Helper  •  Made by data"
 
+# Forum tag names (must exist in your forum channel)
+SOLVED_TAG_NAME = "Solved"
+UNSOLVED_TAG_NAME = "Unsolved"   # rename to "Pending" here if you prefer
+
 # ---- Timers (seconds) ----
-AUTO_CLOSE_SECONDS = 3600        # after "solved", thread closes (1 hour)
+AUTO_CLOSE_SECONDS = 3600        # after "solved", the post closes (1 hour)
 INACTIVITY_SECONDS = 86400       # silence before the check-in card (24 hours)
 FOLLOWUP_WAIT_SECONDS = 86400    # wait after the card before auto-solving (24 hours)
-CHECK_EVERY_MINUTES = 15         # how often the bot scans threads
+CHECK_EVERY_MINUTES = 15         # how often the bot scans posts
 # Tip: set the two 86400 values to 60 to test quickly.
 
 # thread_id -> pending auto-close task
@@ -173,10 +177,57 @@ def is_staff(interaction: discord.Interaction):
     return False
 
 
-def clean_name(name):
-    name = re.sub(r"[^a-zA-Z0-9-]", "-", name.lower())
-    name = re.sub(r"-+", "-", name).strip("-")
-    return name[:70] or "member"
+def is_support_post(channel):
+    return (
+        isinstance(channel, discord.Thread)
+        and channel.parent_id == SUPPORT_CHANNEL_ID
+    )
+
+
+# ---------------------------------
+# FORUM TAG HELPERS
+# ---------------------------------
+
+def find_tag(forum: discord.ForumChannel, name: str):
+    return discord.utils.find(
+        lambda t: t.name.lower() == name.lower(),
+        forum.available_tags
+    )
+
+
+async def set_status(thread: discord.Thread, status: str, **extra):
+    """
+    Swaps the Solved / Unsolved tag on a forum post.
+    status: "solved" or "unsolved". Extra kwargs go to thread.edit().
+    """
+    forum = thread.parent
+    kwargs = dict(extra)
+
+    if isinstance(forum, discord.ForumChannel):
+        solved_tag = find_tag(forum, SOLVED_TAG_NAME)
+        unsolved_tag = find_tag(forum, UNSOLVED_TAG_NAME)
+        target = solved_tag if status == "solved" else unsolved_tag
+
+        if target is None:
+            print(f"[TAG WARNING] Tag for '{status}' not found in forum.")
+        else:
+            status_ids = {t.id for t in (solved_tag, unsolved_tag) if t}
+            tags = [t for t in thread.applied_tags if t.id not in status_ids]
+            tags.append(target)
+            kwargs["applied_tags"] = tags
+
+    if kwargs:
+        try:
+            await thread.edit(**kwargs)
+        except discord.HTTPException as error:
+            print(f"[SET STATUS ERROR] {error}")
+
+
+def has_solved_tag(thread: discord.Thread):
+    return any(
+        t.name.lower() == SOLVED_TAG_NAME.lower()
+        for t in thread.applied_tags
+    )
 
 
 # ---------------------------------
@@ -218,13 +269,9 @@ def cancel_followup(thread_id: int):
 
 
 async def get_thread_owner_id(thread: discord.Thread):
-    """Finds who opened the request, from the starter message."""
-    parent = thread.parent
-    if parent is None:
-        return None
-
+    """Finds who opened the report, from the first message in the post."""
     try:
-        starter = await parent.fetch_message(thread.id)
+        starter = await thread.fetch_message(thread.id)
     except discord.HTTPException:
         return None
 
@@ -256,7 +303,7 @@ class FollowUpRow(discord.ui.ActionRow):
     ):
         if not self.can_use(interaction):
             await interaction.response.send_message(
-                "Only the person who opened this request or staff "
+                "Only the person who opened this report or staff "
                 "can use these buttons.",
                 ephemeral=True
             )
@@ -266,6 +313,7 @@ class FollowUpRow(discord.ui.ActionRow):
         close_at = int(time.time()) + AUTO_CLOSE_SECONDS
 
         await interaction.response.edit_message(view=solved_card(close_at))
+        await set_status(self.thread, "solved")
         start_auto_close(self.thread)
 
     @discord.ui.button(
@@ -279,7 +327,7 @@ class FollowUpRow(discord.ui.ActionRow):
     ):
         if not self.can_use(interaction):
             await interaction.response.send_message(
-                "Only the person who opened this request or staff "
+                "Only the person who opened this report or staff "
                 "can use these buttons.",
                 ephemeral=True
             )
@@ -334,8 +382,9 @@ async def followup_timeout(thread: discord.Thread, message: discord.Message):
     try:
         close_at = int(time.time()) + AUTO_CLOSE_SECONDS
         await message.edit(view=solved_card(close_at))
+        await set_status(thread, "solved")
         start_auto_close(thread)
-        print(f"[AUTO SOLVED] Thread {thread.id} had no reply")
+        print(f"[AUTO SOLVED] Post {thread.id} had no reply")
     except discord.HTTPException as error:
         print(f"[FOLLOWUP TIMEOUT ERROR] {error}")
 
@@ -349,17 +398,20 @@ async def send_followup(thread: discord.Thread, user_id: int):
 
 @tasks.loop(minutes=CHECK_EVERY_MINUTES)
 async def inactivity_check():
-    channel = bot.get_channel(SUPPORT_CHANNEL_ID)
+    forum = bot.get_channel(SUPPORT_CHANNEL_ID)
 
-    if not isinstance(channel, discord.TextChannel):
+    if not isinstance(forum, discord.ForumChannel):
         return
 
-    for thread in list(channel.threads):
+    for thread in list(forum.threads):
         try:
             if thread.archived or thread.locked:
                 continue
 
             if thread.id in pending_followups or thread.id in close_tasks:
+                continue
+
+            if has_solved_tag(thread):
                 continue
 
             last = None
@@ -383,7 +435,7 @@ async def inactivity_check():
                 continue
 
             await send_followup(thread, owner_id)
-            print(f"[FOLLOWUP] Check-in sent in thread {thread.id}")
+            print(f"[FOLLOWUP] Check-in sent in post {thread.id}")
 
         except discord.HTTPException as error:
             print(f"[INACTIVITY ERROR] {error}")
@@ -400,11 +452,11 @@ async def before_inactivity_check():
 
 class SupportModal(discord.ui.Modal):
     def __init__(self):
-        super().__init__(title="RSS Helper • Support Request")
+        super().__init__(title="RSS Helper • Bug Report")
 
         self.subject = discord.ui.TextInput(
             label="Request subject",
-            placeholder="What do you need help with?",
+            placeholder="What is the bug or problem?",
             max_length=100
         )
 
@@ -431,20 +483,38 @@ class SupportModal(discord.ui.Modal):
             )
             return
 
-        channel = interaction.guild.get_channel(SUPPORT_CHANNEL_ID)
+        forum = interaction.guild.get_channel(SUPPORT_CHANNEL_ID)
 
-        if channel is None:
+        if forum is None:
             try:
-                channel = await interaction.guild.fetch_channel(
+                forum = await interaction.guild.fetch_channel(
                     SUPPORT_CHANNEL_ID
                 )
             except discord.HTTPException:
-                channel = None
+                forum = None
 
-        if not isinstance(channel, discord.TextChannel):
+        if not isinstance(forum, discord.ForumChannel):
             await interaction.followup.send(
                 "The support channel is not configured correctly. "
+                "It must be a forum channel. "
                 "Please contact a server administrator.",
+                ephemeral=True
+            )
+            return
+
+        unsolved_tag = find_tag(forum, UNSOLVED_TAG_NAME)
+
+        if unsolved_tag is None or find_tag(forum, SOLVED_TAG_NAME) is None:
+            await interaction.followup.send(
+                embed=make_embed(
+                    "Forum Tags Missing",
+                    (
+                        f"The support forum needs two tags named "
+                        f"**{SOLVED_TAG_NAME}** and **{UNSOLVED_TAG_NAME}**.\n\n"
+                        "Please ask an administrator to add them."
+                    ),
+                    RED
+                ),
                 ephemeral=True
             )
             return
@@ -463,7 +533,7 @@ class SupportModal(discord.ui.Modal):
                 ),
                 (
                     "Request Status",
-                    "🟡 Pending",
+                    "🔴 Unsolved",
                     True
                 ),
                 (
@@ -485,30 +555,25 @@ class SupportModal(discord.ui.Modal):
         )
 
         try:
-            starter = await channel.send(embed=request_embed)
-
-            # 3 days, so threads don't auto-archive before the 24h check-in
-            thread = await starter.create_thread(
-                name=f"support-{clean_name(interaction.user.name)}",
+            created = await forum.create_thread(
+                name=self.subject.value,
+                embed=request_embed,
+                applied_tags=[unsolved_tag],
                 auto_archive_duration=4320
             )
+            thread = created.thread
 
-            staff_mention = (
-                f"<@&{STAFF_ROLE_ID}>"
-                if STAFF_ROLE_ID else None
-            )
-
-            if staff_mention:
+            if STAFF_ROLE_ID:
                 await thread.send(
-                    content=f"{staff_mention} A new support request is waiting."
+                    content=f"<@&{STAFF_ROLE_ID}> A new support request is waiting."
                 )
 
             success_embed = make_embed(
                 "Request Successfully Created",
                 (
                     "Your support request has been sent.\n\n"
-                    f"**Support Thread:** {thread.mention}\n"
-                    "**Status:** 🟡 Pending\n\n"
+                    f"**Support Post:** {thread.mention}\n"
+                    "**Status:** 🔴 Unsolved\n\n"
                     "Our staff team will assist you when available."
                 ),
                 GREEN,
@@ -532,7 +597,7 @@ class SupportModal(discord.ui.Modal):
                     (
                         "RSS Helper cannot create the support request.\n\n"
                         "Please ask an administrator to check the bot's "
-                        "channel and thread permissions."
+                        "forum and post permissions."
                     ),
                     RED
                 ),
@@ -573,7 +638,7 @@ async def support(interaction: discord.Interaction):
 
 
 # ---------------------------------
-# MARK SUPPORT REQUEST AS SOLVED
+# MARK AS SOLVED (BUG FIXED)
 # ---------------------------------
 
 @bot.tree.command(
@@ -594,9 +659,9 @@ async def solved(interaction: discord.Interaction):
 
     thread = interaction.channel
 
-    if not isinstance(thread, discord.Thread):
+    if not is_support_post(thread):
         await interaction.response.send_message(
-            "This command must be used inside a support thread.",
+            "This command must be used inside a support post.",
             ephemeral=True
         )
         return
@@ -613,21 +678,22 @@ async def solved(interaction: discord.Interaction):
         except discord.HTTPException:
             pass
 
+    await set_status(thread, "solved")
     start_auto_close(thread)
 
     print(
-        f"[SOLVED] Thread {thread.id} marked solved "
+        f"[SOLVED] Post {thread.id} marked solved "
         f"by {interaction.user} ({interaction.user.id})"
     )
 
 
 # ---------------------------------
-# CANCEL AUTO-CLOSE / REOPEN
+# MARK AS UNSOLVED (BUG NOT FIXED)
 # ---------------------------------
 
 @bot.tree.command(
     name="unsolve",
-    description="Cancel the auto close and reopen a support request."
+    description="Mark a request as not fixed and reopen it."
 )
 async def unsolve(interaction: discord.Interaction):
     if not is_staff(interaction):
@@ -643,9 +709,9 @@ async def unsolve(interaction: discord.Interaction):
 
     thread = interaction.channel
 
-    if not isinstance(thread, discord.Thread):
+    if not is_support_post(thread):
         await interaction.response.send_message(
-            "This command must be used inside a support thread.",
+            "This command must be used inside a support post.",
             ephemeral=True
         )
         return
@@ -669,10 +735,7 @@ async def unsolve(interaction: discord.Interaction):
 
     await interaction.response.send_message(view=card)
 
-    try:
-        await thread.edit(archived=False, locked=False)
-    except discord.HTTPException as error:
-        print(f"[UNSOLVE ERROR] {error}")
+    await set_status(thread, "unsolved", archived=False, locked=False)
 
 
 # ---------------------------------
@@ -724,7 +787,7 @@ async def help_command(interaction: discord.Interaction):
             (
                 "Member Commands",
                 (
-                    "`/support` — Create a support request.\n"
+                    "`/support` — Report a bug or ask for help.\n"
                     "`/ping` — Check the bot's status."
                 ),
                 False
@@ -732,8 +795,8 @@ async def help_command(interaction: discord.Interaction):
             (
                 "Staff Commands",
                 (
-                    "`/solved` — Mark a request as solved.\n"
-                    "`/unsolve` — Cancel auto close and reopen."
+                    "`/solved` — The bug is fixed.\n"
+                    "`/unsolve` — The bug is not fixed, reopen it."
                 ),
                 False
             ),
