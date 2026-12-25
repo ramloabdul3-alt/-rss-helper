@@ -1,12 +1,14 @@
 import os
 import re
+import json
 import time
 import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 load_dotenv()
 
@@ -23,6 +25,7 @@ PURPLE = 0x8B5CF6
 GOLD = 0xF2C879
 GREEN = 0x57F287
 RED = 0xED4245
+AMBER = 0xF2A03D
 
 FOOTER = "RSS Helper  •  Made by data"
 
@@ -37,13 +40,30 @@ FOLLOWUP_WAIT_SECONDS = 86400    # wait after the card before auto-solving (24 h
 CHECK_EVERY_MINUTES = 15         # how often the bot scans posts
 # Tip: set the two 86400 values to 60 to test quickly.
 
+# ---- Anti-ping protection ----
+PROTECTED_USER_IDS = {1510670623754686514}   # people nobody is allowed to ping
+PROTECTED_NAME = "Data"                      # name shown in the warning
+PING_WARNINGS = 1                # warnings before the timeout starts
+PING_TIMEOUT_MINUTES = 10        # timeout length
+PING_RESET_HOURS = 24            # offences are forgotten after this long
+PUNISH_REPLY_PINGS = False       # False = a normal reply to their message is NOT punished
+PING_EXEMPT_ROLE_IDS = set()     # role IDs that are allowed to ping, for example {123456789}
+ANTIPING_ON_BY_DEFAULT = True    # used until you change it with /antiping
+SETTINGS_FILE = Path(os.getenv("DATA_DIR", "data")) / "rss-helper-settings.json"
+ENABLE_MESSAGE_CONTENT = False   # set True (and enable Message Content Intent in the
+                                 # Developer Portal) only if test pings are not caught
+
 # thread_id -> pending auto-close task
 close_tasks: dict[int, asyncio.Task] = {}
 
 # thread_id -> (timeout task, the check-in card message)
 pending_followups: dict[int, tuple] = {}
 
+# user_id -> list of times they pinged a protected person
+ping_offences: dict[int, list] = {}
+
 intents = discord.Intents.default()
+intents.message_content = ENABLE_MESSAGE_CONTENT
 
 
 class RSSHelper(commands.Bot):
@@ -68,6 +88,12 @@ class RSSHelper(commands.Bot):
             inactivity_check.start()
 
     async def on_message(self, message):
+        # Anti-ping runs first
+        try:
+            await handle_ping(message)
+        except Exception as error:
+            print(f"[ANTI-PING ERROR] {type(error).__name__}: {error}")
+
         # If the member replies, remove the pending check-in card
         if not message.author.bot and isinstance(message.channel, discord.Thread):
             entry = cancel_followup(message.channel.id)
@@ -145,6 +171,29 @@ def status_card(title, text, color):
     return view
 
 
+def support_card(title, text, color, button_label=None, button_url=None):
+    view = discord.ui.LayoutView()
+
+    container = discord.ui.Container(accent_colour=color)
+    container.add_item(discord.ui.TextDisplay(f"### {title}"))
+    container.add_item(discord.ui.Separator())
+    container.add_item(discord.ui.TextDisplay(text))
+
+    if button_url:
+        container.add_item(
+            discord.ui.ActionRow(
+                discord.ui.Button(
+                    label=button_label,
+                    style=discord.ButtonStyle.link,
+                    url=button_url
+                )
+            )
+        )
+
+    view.add_item(container)
+    return view
+
+
 def solved_card(close_at):
     return status_card(
         "Marked as Solved",
@@ -182,6 +231,189 @@ def is_support_post(channel):
         isinstance(channel, discord.Thread)
         and channel.parent_id == SUPPORT_CHANNEL_ID
     )
+
+
+# ---------------------------------
+# ANTI-PING ON/OFF SWITCH
+# ---------------------------------
+
+def load_antiping_state():
+    try:
+        data = json.loads(SETTINGS_FILE.read_text("utf-8"))
+        return bool(data.get("antiping", ANTIPING_ON_BY_DEFAULT))
+    except (FileNotFoundError, ValueError, OSError, AttributeError):
+        return ANTIPING_ON_BY_DEFAULT
+
+
+def save_antiping_state(value):
+    try:
+        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = SETTINGS_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"antiping": bool(value)}), "utf-8")
+        os.replace(temporary, SETTINGS_FILE)
+        return True
+    except OSError as error:
+        print(f"[SETTINGS ERROR] Could not save the anti-ping switch: {error}")
+        return False
+
+
+settings = {"antiping": load_antiping_state()}
+
+
+# ---------------------------------
+# ANTI-PING PROTECTION
+# ---------------------------------
+
+def record_ping_offence(user_id, now):
+    """Remembers this offence and returns how many recent ones the user has."""
+    window = PING_RESET_HOURS * 3600
+    recent = [t for t in ping_offences.get(user_id, []) if now - t < window]
+    recent.append(now)
+    ping_offences[user_id] = recent
+    return len(recent)
+
+
+def ping_action(count):
+    """1st offence(s) = warning, after that = timeout."""
+    return "warn" if count <= PING_WARNINGS else "timeout"
+
+
+async def replied_author_id(message):
+    """If this message is a reply, returns the ID of the author being replied to."""
+    reference = message.reference
+    if reference is None:
+        return None
+
+    resolved = reference.resolved
+    if isinstance(resolved, discord.Message):
+        return resolved.author.id
+
+    if reference.message_id:
+        try:
+            original = await message.channel.fetch_message(reference.message_id)
+            return original.author.id
+        except discord.HTTPException:
+            return None
+
+    return None
+
+
+async def handle_ping(message):
+    if not settings["antiping"]:
+        return
+
+    if message.author.bot or message.guild is None:
+        return
+
+    author = message.author
+
+    if author.id in PROTECTED_USER_IDS:
+        return
+
+    if not any(user.id in PROTECTED_USER_IDS for user in message.mentions):
+        return
+
+    if isinstance(author, discord.Member) and any(
+        role.id in PING_EXEMPT_ROLE_IDS for role in author.roles
+    ):
+        return
+
+    # A normal reply to their message also pings them. Don't punish that by default.
+    if not PUNISH_REPLY_PINGS:
+        explicit = any(
+            f"<@{pid}>" in message.content or f"<@!{pid}>" in message.content
+            for pid in PROTECTED_USER_IDS
+        )
+        if not explicit and await replied_author_id(message) in PROTECTED_USER_IDS:
+            return
+
+    # Count the offence before any waiting, so rapid pings are counted in order
+    count = record_ping_offence(author.id, time.time())
+    action = ping_action(count)
+
+    try:
+        await message.delete()
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        pass
+
+    guild = message.guild
+    allowed = discord.AllowedMentions(users=[author])
+
+    if action == "timeout" and isinstance(author, discord.Member):
+        cannot_timeout = (
+            author.id == guild.owner_id
+            or author.top_role >= guild.me.top_role
+        )
+
+        if not cannot_timeout:
+            try:
+                await author.timeout(
+                    timedelta(minutes=PING_TIMEOUT_MINUTES),
+                    reason=f"Repeatedly pinging {PROTECTED_NAME}"
+                )
+
+                await message.channel.send(
+                    view=status_card(
+                        "Timed out",
+                        f"{author.mention} was timed out for "
+                        f"{PING_TIMEOUT_MINUTES} minutes for repeatedly pinging "
+                        f"{PROTECTED_NAME}.",
+                        RED
+                    ),
+                    delete_after=20,
+                    allowed_mentions=allowed
+                )
+
+                try:
+                    await author.send(
+                        view=status_card(
+                            "You got timed out",
+                            f"**Reason:** Repeatedly pinging {PROTECTED_NAME}\n"
+                            f"**Duration:** {PING_TIMEOUT_MINUTES} minutes\n"
+                            f"**Server:** {guild.name}",
+                            RED
+                        )
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+                print(f"[ANTI-PING] Timed out {author} ({author.id})")
+                return
+
+            except (discord.Forbidden, discord.HTTPException) as error:
+                print(f"[ANTI-PING] Could not time out {author}: {error}")
+
+    # Warning (also used when a timeout isn't possible)
+    try:
+        await message.channel.send(
+            view=status_card(
+                "Please don't ping",
+                f"{author.mention}, please don't ping {PROTECTED_NAME}. "
+                f"Your message was removed.\n"
+                f"If you do it again you will get a "
+                f"{PING_TIMEOUT_MINUTES}-minute timeout.",
+                AMBER
+            ),
+            delete_after=15,
+            allowed_mentions=allowed
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+    try:
+        await author.send(
+            view=status_card(
+                "You got warned",
+                f"**Reason:** Pinging {PROTECTED_NAME}\n"
+                f"**Server:** {guild.name}\n"
+                f"Next time you will get a {PING_TIMEOUT_MINUTES}-minute timeout.",
+                AMBER
+            )
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+    print(f"[ANTI-PING] Warned {author} ({author.id})")
 
 
 # ---------------------------------
@@ -268,6 +500,17 @@ def cancel_followup(thread_id: int):
     return entry
 
 
+def collect_text(parts):
+    found = []
+    for part in parts or []:
+        content = getattr(part, "content", None)
+        if isinstance(content, str):
+            found.append(content)
+        for attr in ("children", "components"):
+            found.extend(collect_text(getattr(part, attr, None)))
+    return found
+
+
 async def get_thread_owner_id(thread: discord.Thread):
     """Finds who opened the report, from the first message in the post."""
     try:
@@ -277,6 +520,11 @@ async def get_thread_owner_id(thread: discord.Thread):
 
     if starter.embeds and starter.embeds[0].fields:
         match = re.search(r"`(\d{15,25})`", starter.embeds[0].fields[0].value)
+        if match:
+            return int(match.group(1))
+
+    for text in collect_text(starter.components):
+        match = re.search(r"<@!?(\d{15,25})>", text)
         if match:
             return int(match.group(1))
 
@@ -449,6 +697,7 @@ async def before_inactivity_check():
 # ---------------------------------
 # SUPPORT REQUEST MODAL
 # ---------------------------------
+
 class SupportModal(discord.ui.Modal):
     def __init__(self):
         super().__init__(title="RSS Helper • Bug Report")
@@ -612,6 +861,8 @@ class SupportModal(discord.ui.Modal):
                 ),
                 ephemeral=True
             )
+
+
 # ---------------------------------
 # SUPPORT COMMAND
 # ---------------------------------
@@ -733,6 +984,61 @@ async def unsolve(interaction: discord.Interaction):
 
 
 # ---------------------------------
+# ANTI-PING SWITCH COMMAND
+# ---------------------------------
+
+@bot.tree.command(
+    name="antiping",
+    description="Turn anti-ping protection on or off (protected users only)."
+)
+@app_commands.describe(mode="Choose on, off or status")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="on", value="on"),
+    app_commands.Choice(name="off", value="off"),
+    app_commands.Choice(name="status", value="status"),
+])
+async def antiping(interaction: discord.Interaction, mode: app_commands.Choice[str]):
+    if interaction.user.id not in PROTECTED_USER_IDS:
+        await interaction.response.send_message(
+            view=status_card(
+                "Access Denied",
+                "Only the protected owner can change anti-ping.",
+                RED
+            ),
+            ephemeral=True
+        )
+        return
+
+    note = ""
+
+    if mode.value in ("on", "off"):
+        settings["antiping"] = mode.value == "on"
+
+        if settings["antiping"]:
+            ping_offences.clear()
+
+        if not save_antiping_state(settings["antiping"]):
+            note = "\nI could not save this, so it may reset when I restart."
+
+    if settings["antiping"]:
+        card = status_card(
+            "Anti-ping is ON",
+            f"Pinging {PROTECTED_NAME} will delete the message, warn, "
+            f"then time out for {PING_TIMEOUT_MINUTES} minutes.{note}",
+            GREEN
+        )
+    else:
+        card = status_card(
+            "Anti-ping is OFF",
+            f"Pings are allowed right now. Use {bot.cmd('antiping')} "
+            f"and choose on to turn it back on.{note}",
+            AMBER
+        )
+
+    await interaction.response.send_message(view=card, ephemeral=True)
+
+
+# ---------------------------------
 # PING COMMAND
 # ---------------------------------
 
@@ -790,7 +1096,8 @@ async def help_command(interaction: discord.Interaction):
                 "Staff Commands",
                 (
                     "`/solved` — The bug is fixed.\n"
-                    "`/unsolve` — The bug is not fixed, reopen it."
+                    "`/unsolve` — The bug is not fixed, reopen it.\n"
+                    "`/antiping` — Turn anti-ping on or off (owner only)."
                 ),
                 False
             ),
